@@ -282,8 +282,13 @@ When RESET-SEARCH is non-nil, discard all cached index rows first."
          (source org-llm-wiki-source-directory)
          (pages (org-llm-wiki-call-with-lock
                  root (lambda () (org-llm-wiki-derived-refresh nil nil reset-search))))
-         (db (org-llm-wiki-search-open root)))
-    (cl-labels ((next (rest failures)
+         (db (org-llm-wiki-search-open root))
+         (dispatch org-llm-wiki--background-dispatch))
+    (cl-labels ((resume (rest failures)
+                  (if dispatch
+                      (funcall dispatch (lambda () (next rest failures)))
+                    (run-at-time 0 nil #'next rest failures)))
+                (next (rest failures)
                   (if (null rest)
                       (progn
                         (org-llm-wiki-search-close db)
@@ -299,10 +304,9 @@ When RESET-SEARCH is non-nil, discard all cached index rows first."
                           (org-llm-wiki-search-embed-page
                            db (plist-get page :id)
                            (lambda (status)
-                             (run-at-time 0 nil #'next (cdr rest)
-                                          (+ failures (if (eq status 'ok) 0 1))))
+                             (resume (cdr rest) (+ failures (if (eq status 'ok) 0 1))))
                            valid (plist-get page :hash))
-                        (error (run-at-time 0 nil #'next (cdr rest) (1+ failures))))))))
+                        (error (resume (cdr rest) (1+ failures))))))))
       (next pages 0))))
 
 (defun org-llm-wiki-reindex-search (&optional keyword-only)

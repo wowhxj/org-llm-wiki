@@ -288,6 +288,8 @@ PAGE has :id, wiki-relative :path, :title, :type, :tags, :body and :hash."
 
 (defun org-llm-wiki-search--embed (text callback)
   "Asynchronously embed TEXT and call CALLBACK with vector or nil."
+  (when (fboundp 'org-llm-wiki--background-callback)
+    (setq callback (org-llm-wiki--background-callback callback)))
   (condition-case nil
       (let* ((backend org-llm-wiki-embedding-backend)
              (ollama (eq (plist-get backend :kind) 'ollama))

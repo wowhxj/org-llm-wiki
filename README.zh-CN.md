@@ -91,6 +91,8 @@
 | `org-llm-wiki-digest` | 消化来源目录并对账已有 Wiki 页面。 |
 | `org-llm-wiki-search` / `org-llm-wiki-backlinks` | 在 Emacs 中搜索 Wiki 或查看当前页的反链。 |
 | `org-llm-wiki-query` | 基于检索到的 Wiki 片段提问，用 `C-c C-s` 保存带出处的答案。 |
+| `org-llm-wiki-progress` | 查看当前或最近一次消化的阶段、扫描进度和事件。 |
+| `org-llm-wiki-abort` | 取消正在进行的消化。 |
 | `org-llm-wiki-status` / `org-llm-wiki-conflicts` | 查看待处理事项或审阅冲突。 |
 | `org-llm-wiki-open-html` | 用浏览器打开本地阅读站点。也可直接打开导出的 `_site/index.html` 做离线关键词搜索。 |
 | `org-llm-wiki-schedule-mode` | 在 Emacs 运行期间启用每日消化。 |

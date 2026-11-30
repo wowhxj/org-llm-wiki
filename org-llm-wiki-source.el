@@ -348,13 +348,18 @@ suffix prefixed with FALLBACK-PREFIX (default \"item\")."
                        for key = (if (and (null id) (> (gethash base counts) 1))
                                      (concat base "~" (org-llm-wiki-sha256-string text))
                                    base)
-                       append (progn
-                                (when (gethash key seen)
-                                  (error "Ambiguous source heading: %s" base))
-                                (puthash key t seen)
-                                (org-llm-wiki-source--own-units
-                                 text key relpath outline id (or (car (last outline)) title)
-                                 (plist-get node :all-tags))))))))
+                       append (if-let* ((previous (gethash key seen)))
+                                   (progn
+                                     (when id (error "Duplicate Org ID in source: %s" id))
+                                     (dolist (unit previous)
+                                       (setf (plist-get unit :status) 'blocked
+                                             (plist-get unit :effective-text) nil))
+                                     nil)
+                                 (let ((units (org-llm-wiki-source--own-units
+                                               text key relpath outline id (or (car (last outline)) title)
+                                               (plist-get node :all-tags))))
+                                   (puthash key units seen)
+                                   (copy-sequence units))))))))
 
 (defun org-llm-wiki-source-redact-and-split (file relpath)
   "Read FILE as inert UTF-8 Org and return visible units for RELPATH."
@@ -405,6 +410,9 @@ This function does not follow links, evaluate code, or load local variables."
 
 ;;; Authoritative scan
 
+(defvar org-llm-wiki-source--progress nil
+  "Optional function called with checked and total file counts during a scan.")
+
 (defun org-llm-wiki-source-scan (&optional previous-files root)
   "Scan ROOT and return file metadata, visible units and explicit errors.
 PREVIOUS-FILES holds cached metadata, without source body text.  A file
@@ -416,8 +424,12 @@ abort the scan so its result cannot be used to infer deletions."
          (policy (org-llm-wiki-source-policy-hash))
          (files (org-llm-wiki-source-list-files dir))
          (units (make-hash-table :test 'equal))
+         (checked 0) (total (length files))
          entries errors)
     (dolist (relative files)
+      (when org-llm-wiki-source--progress
+        (funcall org-llm-wiki-source--progress checked total))
+      (cl-incf checked)
       (let* ((path (expand-file-name relative dir))
              (old (cdr (assoc relative previous-files)))
              (entry
@@ -453,7 +465,7 @@ abort the scan so its result cannot be used to infer deletions."
       (signal 'file-error (list "Org source root changed during scan" dir)))
     (list :files (nreverse entries) :units units :errors (nreverse errors)
           :root dir :root-id root-id
-          :policy policy :stats (list :total-files (length files)
+          :policy policy :stats (list :total-files total
                                       :total-units (hash-table-count units)))))
 
 (defun org-llm-wiki-source-load-unit-text (unit-id relpath &optional root)

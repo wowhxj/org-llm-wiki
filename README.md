@@ -91,6 +91,8 @@ For another embedding backend, edit `:url` and `:model`. `:kind` accepts `openai
 | `org-llm-wiki-digest` | Process the source tree and reconcile existing wiki pages. |
 | `org-llm-wiki-search` / `org-llm-wiki-backlinks` | Find pages and inspect incoming links in Emacs. |
 | `org-llm-wiki-query` | Ask a question using retrieved wiki excerpts. Save a cited answer with `C-c C-s`. |
+| `org-llm-wiki-progress` | Show the current or most recent digest phase, scan progress, and recent events. |
+| `org-llm-wiki-abort` | Cancel an active digest. |
 | `org-llm-wiki-status` / `org-llm-wiki-conflicts` | Check pending work and review changes that need a decision. |
 | `org-llm-wiki-open-html` | Open the local browser reader. The exported `_site/index.html` also works directly from disk with offline keyword search. |
 | `org-llm-wiki-schedule-mode` | Opt in to daily digestion while Emacs is running. |

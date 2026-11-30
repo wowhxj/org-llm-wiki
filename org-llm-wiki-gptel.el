@@ -33,13 +33,24 @@
 (declare-function gptel-request "gptel-request")
 (declare-function gptel-abort "gptel-request" (buf))
 
+(defvar org-llm-wiki--background-dispatch nil
+  "Function that queues continuations for the current Wiki worker.")
+
+(defun org-llm-wiki--background-callback (callback)
+  "Route CALLBACK back to the current Wiki worker when one is active."
+  (if-let* ((dispatch org-llm-wiki--background-dispatch))
+      (lambda (&rest args)
+        (funcall dispatch (lambda () (apply callback args))))
+    callback))
+
 (defun org-llm-wiki-gptel-request (system prompt callback &optional query-p)
   "Send SYSTEM and PROMPT asynchronously; call CALLBACK with TEXT and ERROR.
 ERROR is nil on success, otherwise a nonempty string and TEXT is nil.
 QUERY-P selects `org-llm-wiki-query-model' when configured.  Return an
 idempotent cancellation function; cancellation also invokes CALLBACK once.
 The callback is always deferred, including setup failures and cancellation."
-  (let ((buffer (generate-new-buffer " *org-llm-wiki-gptel*"))
+  (let ((callback (org-llm-wiki--background-callback callback))
+        (buffer (generate-new-buffer " *org-llm-wiki-gptel*"))
         (done nil) (timer nil))
     (cl-labels
         ((finish (text err &optional abort)
