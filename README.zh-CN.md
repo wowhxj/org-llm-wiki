@@ -68,7 +68,7 @@
 
 ;; 来源单元和请求预算（UTF-8 字节）
 (setq org-llm-wiki-unit-max-bytes 24576          ; 单元切分目标
-      org-llm-wiki-unit-hard-max-bytes 98304     ; 不可再切单元的硬上限
+      org-llm-wiki-unit-hard-max-bytes 98304     ; 超限块按行拆分
       org-llm-wiki-ingest-context-page-limit 8   ; 摄取时参考的已有页面数
       org-llm-wiki-ingest-context-max-bytes 98304
       org-llm-wiki-rebuild-input-bytes 98304

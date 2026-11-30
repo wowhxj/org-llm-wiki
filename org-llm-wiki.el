@@ -140,8 +140,9 @@
 
 (defun org-llm-wiki--persist-state (state)
   "Persist body-free STATE and its recovery checkpoint."
-  (org-llm-wiki--save org-llm-wiki--state-checkpoint state)
-  (org-llm-wiki--save org-llm-wiki--state-file state))
+  (let ((serialized (concat (prin1-to-string state) "\n")))
+    (org-llm-wiki--write (org-llm-wiki--path org-llm-wiki--state-checkpoint) serialized)
+    (org-llm-wiki--write (org-llm-wiki--path org-llm-wiki--state-file) serialized)))
 
 (defun org-llm-wiki--unit-metadata (unit)
   "Return a minimal, body-free version of UNIT."
@@ -262,20 +263,23 @@
       (error "Source root identity changed"))
     scan))
 
+(defun org-llm-wiki--validate-scan (state scan)
+  "Return SCAN if its policy and all processed units still match STATE."
+  (when (plist-get scan :errors) (error "Source scan has errors"))
+  (when (and (plist-get state :policy)
+             (not (equal (plist-get state :policy) (plist-get scan :policy))))
+    (error "Source policy changed; reconciliation required"))
+  (dolist (pair (plist-get state :units))
+    (let ((now (gethash (car pair) (plist-get scan :units))))
+      (unless (and now (eq (plist-get now :status) 'ok)
+                   (equal (plist-get now :effective-hash)
+                          (plist-get (cdr pair) :effective-hash)))
+        (error "Processed source changed or missing; reconciliation required: %s" (car pair)))))
+  scan)
+
 (defun org-llm-wiki--checked-scan (state)
   "Return a fresh scan if every processed unit in STATE still matches."
-  (let ((scan (org-llm-wiki--scan state)))
-    (when (plist-get scan :errors) (error "Source scan has errors"))
-    (when (and (plist-get state :policy)
-               (not (equal (plist-get state :policy) (plist-get scan :policy))))
-      (error "Source policy changed; reconciliation required"))
-    (dolist (pair (plist-get state :units))
-      (let ((now (gethash (car pair) (plist-get scan :units))))
-        (unless (and now (eq (plist-get now :status) 'ok)
-                     (equal (plist-get now :effective-hash)
-                            (plist-get (cdr pair) :effective-hash)))
-          (error "Processed source changed or missing; reconciliation required: %s" (car pair)))))
-    scan))
+  (org-llm-wiki--validate-scan state (org-llm-wiki--scan state)))
 
 (defun org-llm-wiki--restore-page (target before after stage archive quarantine)
   "Restore TARGET from ARCHIVE, withdrawing only a verified STAGE candidate.
@@ -619,7 +623,8 @@ Each version contains :id, :path and :hash.  Return nil on uncertainty."
         (org-llm-wiki--publish-run
          (or saved (org-llm-wiki--run-summary
                     run state (if complete 'complete 'interrupted)
-                    (if complete (plist-get state :last-complete-time) (float-time)) 0)))))))
+                    (if complete (plist-get state :last-complete-time) (float-time))
+                     (length (plist-get run :failures)))))))))
 
 (defun org-llm-wiki--start-run-log (mode)
   "Recover previous logging and start a journal for MODE."
@@ -652,8 +657,12 @@ Each version contains :id, :path and :hash.  Return nil on uncertainty."
              (org-llm-wiki--run-summary log (org-llm-wiki--state) status finished
                                         (length (plist-get org-llm-wiki--run :failed))))
           (error (message "Wiki digest log pending recovery"))))
+      (condition-case err
+          (org-llm-wiki--unlock-owned lock)
+        (error
+         (let ((detail (format "Could not release Wiki lock: %s" (error-message-string err))))
+           (setq status 'partial reason (if reason (concat reason ". " detail) detail)))))
       (let ((summary (format "%s%s" status (if reason (concat ": " reason) ""))))
-        (org-llm-wiki--unlock-owned lock)
         (unwind-protect
             (if (plist-get org-llm-wiki--run :phase)
                 (org-llm-wiki--progress summary)
@@ -731,8 +740,21 @@ Each version contains :id, :path and :hash.  Return nil on uncertainty."
 (declare-function org-llm-wiki-ingest-commit "org-llm-wiki-ingest" (prepared response))
 (declare-function org-llm-wiki-ingest-recover "org-llm-wiki-ingest" ())
 
-(defun org-llm-wiki--send-unit (unit ids)
-  "Send UNIT with recalled IDS under the current digest lock."
+(defun org-llm-wiki--record-request-failure (id reason)
+  "Record pending source ID and a body-free failure REASON."
+  (push id (plist-get org-llm-wiki--run :failed))
+  (when-let* ((run (plist-get org-llm-wiki--run :log)))
+    (push (cons id reason) (plist-get run :failures))
+    (setf (plist-get org-llm-wiki--run :log) run)
+    (condition-case nil
+        (org-llm-wiki--save org-llm-wiki--run-journal run)
+      (error (message "Could not checkpoint Wiki failure metadata"))))
+  (message "Wiki source remains pending (%s): %s" reason id))
+
+(defun org-llm-wiki--send-unit (unit ids &optional correcting refreshed)
+  "Send UNIT with recalled IDS under the digest lock.
+When CORRECTING, request a replacement for a rejected page operation.
+REFRESHED is non-nil after retrying a changed snapshot."
   (org-llm-wiki--phase "preparing model request")
   (let ((prepared (org-llm-wiki-ingest-prepare unit ids))
         (wiki org-llm-wiki-directory) (source org-llm-wiki-source-directory)
@@ -741,7 +763,13 @@ Each version contains :id, :path and :hash.  Return nil on uncertainty."
     (org-llm-wiki--phase "waiting for model response")
     (let ((cancel
            (org-llm-wiki-gptel-request-contract
-            (plist-get prepared :system) (plist-get prepared :prompt)
+            (if correcting
+                 (concat (plist-get prepared :system)
+                         "\nThe prior operation was rejected. Update only an authorized page "
+                         "with its exact baseline. For a new page, use a distinct, specific "
+                         "slug. Each page may appear once. Do not detach sources on ingest.")
+               (plist-get prepared :system))
+             (plist-get prepared :prompt)
             (lambda ()
               (let ((org-llm-wiki-directory wiki) (org-llm-wiki-source-directory source))
                 (unless (and (eq ticket (plist-get org-llm-wiki--run :request))
@@ -752,15 +780,29 @@ Each version contains :id, :path and :hash.  Return nil on uncertainty."
                 (setf (plist-get org-llm-wiki--run :request) nil)
                 (let ((org-llm-wiki-directory wiki) (org-llm-wiki-source-directory source))
                   (condition-case err
-                      (progn
-                        (if failure
-                            (let ((id (plist-get unit :unit-id)))
-                              (push id (plist-get org-llm-wiki--run :failed))
-                              (message "Wiki source request remains pending: %s" id))
-                          (progn (org-llm-wiki--phase "saving result")
-                                 (org-llm-wiki-ingest-commit prepared answer)))
-                        (org-llm-wiki--next))
-                    (error (org-llm-wiki--finish 'partial (error-message-string err))))))))))
+                      (let (rejected stale)
+                        (unless failure
+                          (org-llm-wiki--phase "saving result")
+                          (condition-case nil
+                              (org-llm-wiki-ingest-commit prepared answer)
+                            (org-llm-wiki-ingest-rejected (setq rejected t))
+                            (org-llm-wiki-ingest-stale-snapshot (setq stale t))))
+                        (cond
+                         ((and stale (not refreshed))
+                          (org-llm-wiki--phase "retrying with a fresh source snapshot")
+                          (org-llm-wiki--send-unit unit ids correcting t))
+                         ((and rejected (not correcting))
+                          (org-llm-wiki--phase "retrying rejected page operation")
+                          (org-llm-wiki--send-unit unit ids t refreshed))
+                         (t
+                          (when (or failure rejected stale)
+                            (org-llm-wiki--record-request-failure
+                             (plist-get unit :unit-id)
+                             (cond (stale 'source-snapshot-changed)
+                                   (rejected 'rejected-page-operation)
+                                   (t 'model-request-failed))))
+                          (org-llm-wiki--next))))
+                      (error (org-llm-wiki--finish 'partial (error-message-string err))))))))))
       (when (eq ticket (plist-get org-llm-wiki--run :request))
         (setf (plist-get org-llm-wiki--run :cancel) cancel)))))
 
@@ -788,17 +830,23 @@ Each version contains :id, :path and :hash.  Return nil on uncertainty."
     (condition-case err
         (let* ((state (org-llm-wiki--state)) (scan (org-llm-wiki--safe-scan state))
                (units (plist-get scan :units))
-               (failed (plist-get org-llm-wiki--run :failed)) pending blocked)
+               (failed (plist-get org-llm-wiki--run :failed))
+               (processed-ids (make-hash-table :test 'equal))
+               (failed-ids (make-hash-table :test 'equal)) pending blocked)
+          (dolist (entry (plist-get state :units)) (puthash (car entry) t processed-ids))
+          (dolist (id failed) (puthash id t failed-ids))
           (maphash (lambda (id unit)
                      (unless (or (and (plist-get org-llm-wiki--run :scope)
                                       (not (equal (plist-get org-llm-wiki--run :scope)
                                                   (plist-get unit :relpath))))
-                                 (assoc id (plist-get state :units)) (member id failed))
-                       (if (eq (plist-get unit :status) 'ok) (push unit pending)
+                                 (gethash id processed-ids) (gethash id failed-ids))
+                       (if (eq (plist-get unit :status) 'ok)
+                           (when (or (null pending)
+                                     (string< id (plist-get pending :unit-id)))
+                             (setq pending unit))
                          (setq blocked t)))) units)
           (if pending
-              (org-llm-wiki--request-unit
-               (car (sort pending (lambda (a b) (string< (plist-get a :unit-id) (plist-get b :unit-id))))) scan)
+              (org-llm-wiki--request-unit pending scan)
             (require 'org-llm-wiki-derived)
             (org-llm-wiki--phase "refreshing search and site")
             (let ((pages (org-llm-wiki-derived-refresh org-llm-wiki-html-auto-build)))
@@ -878,12 +926,78 @@ Each version contains :id, :path and :hash.  Return nil on uncertainty."
     (org-llm-wiki--progress label)
     (thread-yield)))
 
-(defun org-llm-wiki-progress ()
-  "Show the current or most recent digest progress."
+(defvar-local org-llm-wiki--progress-timer nil)
+
+(defun org-llm-wiki--refresh-external-progress ()
+  "Show digest progress from the current Wiki's persisted metadata."
   (interactive)
-  (if-let* ((buffer (get-buffer "*Org LLM Wiki Progress*")))
-      (display-buffer buffer)
-    (user-error "No Wiki digest has run in this Emacs session")))
+  (let* ((owner (org-llm-wiki--lock-owner))
+         (run (org-llm-wiki--read org-llm-wiki--run-journal))
+         (active (and (plist-get run :id)
+                      (equal (plist-get run :id) (plist-get owner :run-id))
+                      (not (org-llm-wiki--dead-lock-p owner))))
+         (last (unless active (org-llm-wiki--read org-llm-wiki--last-run-file)))
+         (state (org-llm-wiki--state))
+         (inhibit-read-only t))
+    (save-excursion
+      (erase-buffer)
+      (insert (format "Org LLM Wiki — saved progress\n\nWiki: %s\n" (org-llm-wiki--root)))
+      (insert (format "Status: %s\n"
+                      (cond (active (format "Digest running (%s, PID %s)"
+                                            (plist-get run :mode) (plist-get owner :pid)))
+                            (run "Digest journal pending recovery")
+                            (last (format "Last digest: %s" (plist-get last :status)))
+                            (t "No recorded digest"))))
+      (insert (format "Saved source units: %d\n" (length (plist-get state :units))))
+      (when-let* ((files (plist-get state :files)))
+        (insert (format "Eligible units at last saved scan: %d\n"
+                        (cl-loop for (_ . file) in files
+                                 sum (cl-count-if (lambda (unit) (eq (plist-get unit :status) 'ok))
+                                                  (plist-get file :units))))))
+      (insert (format "Wiki pages: %d\n" (length (plist-get state :pages))))
+      (when active
+        (insert (format "Failed units in this run: %d\n" (length (plist-get run :failures)))))
+      (when (plist-get state :suppressed)
+        (insert "Wiki visibility suppressed pending reconciliation\n"))
+      (insert (format "Last checked: %s\n\ng refreshes this view.\n" (format-time-string "%F %T %Z")))
+      (goto-char (point-min)))
+    active))
+
+(define-derived-mode org-llm-wiki-saved-progress-mode special-mode "Wiki Progress"
+  "Display progress read from the Wiki's on-disk state.")
+
+(define-key org-llm-wiki-saved-progress-mode-map (kbd "g")
+            #'org-llm-wiki--refresh-external-progress)
+
+(defun org-llm-wiki--poll-external-progress (buffer)
+  "Refresh BUFFER while it is visible and a digest is active."
+  (when (and (buffer-live-p buffer) (get-buffer-window buffer t))
+    (with-current-buffer buffer
+      (setq org-llm-wiki--progress-timer nil)
+      (when (org-llm-wiki--refresh-external-progress)
+        (setq org-llm-wiki--progress-timer
+              (run-at-time 30 nil #'org-llm-wiki--poll-external-progress buffer))))))
+
+(defun org-llm-wiki-progress ()
+  "Show live local progress or the current Wiki's saved digest progress."
+  (interactive)
+  (let ((local (get-buffer "*Org LLM Wiki Progress*")))
+    (if (and local (or org-llm-wiki--run
+                       (not (org-llm-wiki--read org-llm-wiki--run-journal))))
+        (display-buffer local)
+      (let ((root (org-llm-wiki--root)))
+        (with-current-buffer (get-buffer-create "*Org LLM Wiki Saved Progress*")
+          (unless (derived-mode-p 'org-llm-wiki-saved-progress-mode)
+            (org-llm-wiki-saved-progress-mode))
+          (setq-local org-llm-wiki-directory root)
+          (when (timerp org-llm-wiki--progress-timer)
+            (cancel-timer org-llm-wiki--progress-timer))
+          (let ((active (org-llm-wiki--refresh-external-progress)))
+            (prog1 (display-buffer (current-buffer))
+              (setq org-llm-wiki--progress-timer
+                    (when active
+                      (run-at-time 30 nil #'org-llm-wiki--poll-external-progress
+                                   (current-buffer)))))))))))
 
 (defvar org-llm-wiki--background-dispatch nil)
 (defvar org-llm-wiki-source--progress nil)
@@ -895,7 +1009,7 @@ Each version contains :id, :path and :hash.  Return nil on uncertainty."
   (let ((wiki org-llm-wiki-directory) (source org-llm-wiki-source-directory)
         (directory default-directory) (run org-llm-wiki--run)
         (ready (make-condition-variable (make-mutex) "org-llm-wiki"))
-        (work (list start)) closed (last-report 0.0))
+        (work (list start)) closed (last-report 0.0) (last-yield (float-time)))
     (cl-labels ((enqueue (task)
                   (with-mutex (condition-mutex ready)
                     (unless closed
@@ -913,8 +1027,10 @@ Each version contains :id, :path and :hash.  Return nil on uncertainty."
                   (let ((now (float-time)))
                     (when (> (- now last-report) 1.0)
                       (setq last-report now)
-                      (org-llm-wiki--progress (format "checking sources (%d/%d)" checked total) t)))
-                  (thread-yield)
+                      (org-llm-wiki--progress (format "checking sources (%d/%d)" checked total) t))
+                    (when (or (input-pending-p) (> (- now last-yield) 0.25))
+                      (thread-yield)
+                      (setq last-yield (float-time))))
                   (when (plist-get run :abort-requested)
                     (throw 'org-llm-wiki-cancel-digest 'cancel))))
       (setf (plist-get org-llm-wiki--run :dispatch) #'enqueue)
@@ -1085,7 +1201,8 @@ Scan the complete source tree for safety; unrelated dirty sources remain pending
   (let* ((today (org-llm-wiki--scheduled-time 0))
          (next (if (time-less-p nil today) today (org-llm-wiki--scheduled-time 1))))
     (setq org-llm-wiki--schedule-timer
-          (run-at-time next nil #'org-llm-wiki--scheduled-digest next))))
+          (run-at-time (time-convert next 'list) nil
+                       #'org-llm-wiki--scheduled-digest next))))
 
 (defun org-llm-wiki--scheduled-digest (due)
   "Attempt DUE, folding in today's slot if Emacs woke after it."

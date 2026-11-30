@@ -61,7 +61,7 @@ The callback is always deferred, including setup failures and cancellation."
                (condition-case nil (gptel-abort buffer) (error nil)))
              (run-at-time 0 nil
                           (lambda ()
-                            (when (buffer-live-p buffer) (kill-buffer buffer))
+                            (when (buffer-live-p buffer) (ignore-errors (kill-buffer buffer)))
                             (funcall callback text err)))))
          (cancel () (finish nil "Request cancelled" t)))
       (condition-case err

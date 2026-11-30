@@ -72,7 +72,8 @@ Files larger than this threshold after redaction are split by Org headings."
 
 (defcustom org-llm-wiki-unit-hard-max-bytes 98304
   "Hard maximum UTF-8 byte size for an unsplittable Source Unit.
-Units still exceeding this limit are marked `too-large' and skipped."
+Oversized blocks split on line boundaries after privacy filtering.
+An individual line over this limit leaves its block too large to send."
   :type 'integer
   :group 'org-llm-wiki)
 
@@ -275,7 +276,7 @@ suffix prefixed with FALLBACK-PREFIX (default \"item\")."
   "Return the unnumbered outline when ID has a duplicate fingerprint."
   (when (and (stringp id) (stringp relpath)
              (string-match (concat "\\`" (regexp-quote (concat "org:" relpath "#"))
-                                   "\\(.+\\)~[0-9a-f]\\{64\\}/[0-9]+\\'") id))
+                                   "\\(.+\\)~[0-9a-f]\\{64\\}\\(?:@[0-9a-f]\\{64\\}\\)?/[0-9]+\\(?:~[0-9a-f]\\{64\\}\\.[0-9]+\\)?\\'") id))
     (match-string 1 id)))
 
 (defun org-llm-wiki-source--split-text (text)
@@ -306,16 +307,42 @@ suffix prefixed with FALLBACK-PREFIX (default \"item\")."
           (when current (push current parts))
           (nreverse parts))))))
 
+(defun org-llm-wiki-source--split-oversized-lines (text)
+  "Split filtered TEXT on line boundaries, or return nil for an oversized line."
+  (let ((limit org-llm-wiki-unit-hard-max-bytes)
+        (target (min org-llm-wiki-unit-max-bytes org-llm-wiki-unit-hard-max-bytes))
+        (bytes 0) lines fragments)
+    (catch 'oversized-line
+      (dolist (line (split-string text "\n"))
+        (let ((size (string-bytes line)))
+          (when (> size limit) (throw 'oversized-line nil))
+          (when (and lines (> (+ bytes 1 size) target))
+            (push (string-join (nreverse lines) "\n") fragments)
+            (setq lines nil bytes 0))
+          (setq bytes (+ bytes (if lines 1 0) size))
+          (push line lines)))
+      (when lines (push (string-join (nreverse lines) "\n") fragments))
+      (nreverse fragments))))
+
 (defun org-llm-wiki-source--own-units (text key relpath outline org-id title tags)
   "Produce units from TEXT with logical KEY and source metadata."
-  (let ((parts (org-llm-wiki-source--split-text text)) (number 0))
-    (mapcar (lambda (part)
-              (cl-incf number)
-              (org-llm-wiki-source--make-unit
-               (format "org:%s#%s/%d" relpath key number)
-               relpath outline (and (= (length parts) 1) org-id)
-               title tags part))
-            parts)))
+  (let ((parts (org-llm-wiki-source--split-text text)))
+    (cl-loop for part in parts for number from 1
+             for id = (format "org:%s#%s/%d" relpath key number)
+             for body = (org-llm-wiki-source--normalize-text part)
+             for fragments = (and (> (string-bytes body) org-llm-wiki-unit-hard-max-bytes)
+                                  (org-llm-wiki-source--split-oversized-lines body))
+             append
+             (if fragments
+                 (let ((hash (org-llm-wiki-sha256-string body)))
+                   (cl-loop for fragment in fragments for index from 1
+                            unless (string-blank-p fragment)
+                            collect (org-llm-wiki-source--make-unit
+                                     (format "%s~%s.%08d" id hash index)
+                                     relpath outline nil title tags fragment)))
+               (list (org-llm-wiki-source--make-unit
+                      id relpath outline (and (= (length parts) 1) org-id)
+                      title tags part))))))
 
 (defun org-llm-wiki-source--parse-buffer (relpath)
   "Parse the current buffer as inert Org from RELPATH."
@@ -327,6 +354,8 @@ suffix prefixed with FALLBACK-PREFIX (default \"item\")."
          (title (or (plist-get meta :title) (file-name-base relpath)))
          (counts (make-hash-table :test 'equal))
          (seen (make-hash-table :test 'equal))
+         (outlines (make-hash-table :test 'equal))
+         (collisions (make-hash-table :test 'equal))
          nodes)
     (unless (or (org-llm-wiki-source--tag-excluded-p tags)
                 (org-llm-wiki-source--pgp-encrypted-p preamble))
@@ -339,26 +368,43 @@ suffix prefixed with FALLBACK-PREFIX (default \"item\")."
         (dolist (headline (org-llm-wiki-source--headlines tree))
           (when-let* ((node (org-llm-wiki-source--redact-headline headline tags nil)))
             (collect-node node))))
+      (dolist (entry nodes)
+        (let* ((base (car entry)) (node (cdr entry))
+               (outline (plist-get node :path)))
+          (when (and (null (plist-get node :org-id)) (> (gethash base counts) 1))
+            (let* ((key (concat base "~" (org-llm-wiki-sha256-string (plist-get node :own-text))))
+                   (previous (gethash key outlines)))
+              (when (and previous (not (equal previous outline)))
+                (puthash key t collisions))
+              (puthash key outline outlines)
+              (setcar entry key)))))
       (append (when (org-llm-wiki-source--tag-included-p tags)
                 (org-llm-wiki-source--own-units preamble "@preamble" relpath nil nil title tags))
               (cl-loop for (base . node) in (nreverse nodes)
                        for text = (plist-get node :own-text)
                        for id = (plist-get node :org-id)
                        for outline = (plist-get node :path)
-                       for key = (if (and (null id) (> (gethash base counts) 1))
-                                     (concat base "~" (org-llm-wiki-sha256-string text))
+                       for key = (if (gethash base collisions)
+                                     (concat base "@" (org-llm-wiki-sha256-string
+                                                       (mapconcat (lambda (part)
+                                                                    (format "%d:%s" (length part) part))
+                                                                  outline "")))
                                    base)
                        append (if-let* ((previous (gethash key seen)))
                                    (progn
                                      (when id (error "Duplicate Org ID in source: %s" id))
-                                     (dolist (unit previous)
-                                       (setf (plist-get unit :status) 'blocked
-                                             (plist-get unit :effective-text) nil))
+                                     (unless (and (equal text (plist-get (car previous) :own-text))
+                                                  (equal outline (plist-get (car previous) :path))
+                                                  (equal (plist-get node :all-tags)
+                                                         (plist-get (car previous) :all-tags)))
+                                       (dolist (unit (cdr previous))
+                                         (setf (plist-get unit :status) 'blocked
+                                               (plist-get unit :effective-text) nil)))
                                      nil)
                                  (let ((units (org-llm-wiki-source--own-units
                                                text key relpath outline id (or (car (last outline)) title)
                                                (plist-get node :all-tags))))
-                                   (puthash key units seen)
+                                   (puthash key (cons node units) seen)
                                    (copy-sequence units))))))))
 
 (defun org-llm-wiki-source-redact-and-split (file relpath)
@@ -424,14 +470,19 @@ abort the scan so its result cannot be used to infer deletions."
          (policy (org-llm-wiki-source-policy-hash))
          (files (org-llm-wiki-source-list-files dir))
          (units (make-hash-table :test 'equal))
+         (previous-table (make-hash-table :test 'equal))
          (checked 0) (total (length files))
          entries errors)
+    ;; Keep the first pair, as `assoc' does, even when its value is nil.
+    (dolist (pair previous-files)
+      (when (and (consp pair) (not (gethash (car pair) previous-table)))
+        (puthash (car pair) pair previous-table)))
     (dolist (relative files)
       (when org-llm-wiki-source--progress
         (funcall org-llm-wiki-source--progress checked total))
       (cl-incf checked)
       (let* ((path (expand-file-name relative dir))
-             (old (cdr (assoc relative previous-files)))
+             (old (cdr (gethash relative previous-table)))
              (entry
               (condition-case err
                   (with-temp-buffer
@@ -442,7 +493,10 @@ abort the scan so its result cannot be used to infer deletions."
                     (let* ((hash (secure-hash 'sha256 (current-buffer)))
                            (cached (and (equal hash (plist-get old :raw-hash))
                                         (equal policy (plist-get old :policy))
-                                        (not (plist-get old :error))))
+                                        (not (plist-get old :error))
+                                         (not (cl-some (lambda (unit)
+                                                         (memq (plist-get unit :status) '(blocked too-large)))
+                                                       (plist-get old :units)))))
                            (parsed (if cached (plist-get old :units)
                                      (decode-coding-region (point-min) (point-max) 'utf-8-unix)
                                      (set-buffer-multibyte t)

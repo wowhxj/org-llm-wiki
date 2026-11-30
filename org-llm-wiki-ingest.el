@@ -18,6 +18,10 @@
   :type 'integer :group 'org-llm-wiki)
 
 (define-error 'org-llm-wiki-ingest-conflict "Wiki ingest conflict")
+(define-error 'org-llm-wiki-ingest-rejected "Wiki ingest rejected model operation"
+  'org-llm-wiki-ingest-conflict)
+(define-error 'org-llm-wiki-ingest-stale-snapshot "Wiki source snapshot changed"
+  'org-llm-wiki-ingest-conflict)
 
 (defun org-llm-wiki-ingest--snapshot (scan)
   "Return a body-free authoritative snapshot of SCAN."
@@ -29,6 +33,20 @@
           :policy (plist-get scan :policy)
           :files (org-llm-wiki--files-metadata (plist-get scan :files))
           :units (sort units (lambda (a b) (string< (car a) (car b)))))))
+
+(defun org-llm-wiki-ingest--snapshot-digest (snapshot)
+  "Return the durable SHA-256 fingerprint for a body-free SNAPSHOT."
+  (let ((print-length nil) (print-level nil) (print-circle nil)
+        (print-quoted nil) (print-escape-newlines t)
+        (print-escape-multibyte nil) (print-escape-nonascii nil))
+    (concat "sha256:" (org-llm-wiki-sha256-string (prin1-to-string snapshot)))))
+
+(defun org-llm-wiki-ingest--snapshot-matches-p (saved scan)
+  "Check SAVED, a snapshot digest or legacy full snapshot, against SCAN."
+  (let ((current (org-llm-wiki-ingest--snapshot scan)))
+    (equal saved (if (stringp saved)
+                     (org-llm-wiki-ingest--snapshot-digest current)
+                   current))))
 
 (defun org-llm-wiki-ingest--page-check (id page state)
   "Ensure PAGE ID belongs to STATE and has no user changes or ambiguity."
@@ -150,6 +168,10 @@ Signal `org-llm-wiki-ingest-conflict' on uncertainty.  No data is written."
    "^:SOURCES: .*$$" (concat ":SOURCES: " (string-join sources " "))
    (org-llm-wiki--render change id unit) t t))
 
+(defconst org-llm-wiki-ingest--page-directories
+  '(("concept" . "concepts") ("entity" . "entities")
+    ("comparison" . "comparisons") ("query" . "queries")))
+
 (defun org-llm-wiki-ingest-plan (prepared response-text)
   "Validate RESPONSE-TEXT against PREPARED and return an in-memory plan.
 The returned plist has :unit, :snapshot and :operations.  Each operation has
@@ -165,25 +187,23 @@ performs no writes.  In particular, it does not commit a partial set of pages."
     (unless (and (eq (plist-get prepared :version) 1)
                  (not (plist-get state :suppressed))
                  (equal state (plist-get prepared :state))
-                 (equal (org-llm-wiki-ingest--snapshot scan) (plist-get prepared :snapshot))
                  (not (assoc unit-id (plist-get state :units)))
                  (equal (cdr (assoc "mode" response)) "ingest")
                  (equal (cdr (assoc "source_unit_id" response)) unit-id))
       (signal 'org-llm-wiki-ingest-conflict (list "Source or request baseline changed")))
+    (unless (equal (org-llm-wiki-ingest--snapshot scan) (plist-get prepared :snapshot))
+      (signal 'org-llm-wiki-ingest-stale-snapshot nil))
     (org-llm-wiki--unit-text unit scan)
     (cl-loop for change across (cdr (assoc "changes" response)) do
              (unless (equal (cdr (assoc "action" change)) "upsert")
-               (signal 'org-llm-wiki-ingest-conflict (list "Detach is not allowed for a new source")))
+               (signal 'org-llm-wiki-ingest-rejected (list "Detach is not allowed for a new source")))
              (let* ((type (cdr (assoc "type" change)))
                     (model-id (cdr (assoc "page_id" change)))
                     (newp (eq model-id :null))
                     (slug (and newp (org-llm-wiki-normalize-slug (cdr (assoc "slug_hint" change)))))
                     (id (if newp (format "org-llm-wiki:%s:%s" type slug) model-id))
                     (before (unless newp (cdr (assoc id (plist-get prepared :authorized)))))
-                    (path (if newp (format "%s/%s.org" (cdr (assoc type '(("concept" . "concepts")
-                                                                          ("entity" . "entities")
-                                                                          ("comparison" . "comparisons")
-                                                                          ("query" . "queries")))) slug)
+                    (path (if newp (format "%s/%s.org" (cdr (assoc type org-llm-wiki-ingest--page-directories)) slug)
                             (plist-get before :path)))
                     (target (and path (org-llm-wiki--path path)))
                     (base (cdr (assoc "base_output_sha256" change)))
@@ -200,7 +220,7 @@ performs no writes.  In particular, it does not commit a partial set of pages."
                                      (not (file-exists-p target)) (not (get-file-buffer target)))
                               (and before (equal type (cadr (split-string id ":")))
                                    (equal (string-remove-prefix "sha256:" base) (plist-get before :hash)))))
-                 (signal 'org-llm-wiki-ingest-conflict (list "Unauthorized or conflicting page operation")))
+                 (signal 'org-llm-wiki-ingest-rejected (list "Unauthorized or conflicting page operation")))
                (when before (org-llm-wiki-ingest--page-context id before state scan))
                (puthash id t seen-ids) (puthash path t seen-paths)
                (let* ((text (org-llm-wiki-ingest--render change id unit sources))
@@ -226,8 +246,8 @@ performs no writes.  In particular, it does not commit a partial set of pages."
                  (string-match
                   "\\`org-llm-wiki:\\(concept\\|entity\\|comparison\\|query\\):\\([a-z0-9-]+\\)\\'" id)
                  (equal relative (format "%s/%s.org"
-                                         (if (equal (match-string 1 id) "entity")
-                                             "entities" (concat (match-string 1 id) "s"))
+                                         (cdr (assoc (match-string 1 id)
+                                                      org-llm-wiki-ingest--page-directories))
                                          (match-string 2 id)))
                  (equal relative (plist-get after :path)))
       (error "Invalid staged ingest target"))
@@ -300,8 +320,8 @@ performs no writes.  In particular, it does not commit a partial set of pages."
           (unless (or (null already) (equal already unit))
             (error "Staged ingest source baseline changed"))
           (when (or (plist-get journal :withdrawn)
-                    (not (equal (org-llm-wiki-ingest--snapshot scan)
-                                (plist-get journal :snapshot))))
+                    (not (org-llm-wiki-ingest--snapshot-matches-p
+                           (plist-get journal :snapshot) scan)))
             ;; The next recovery continues withdrawal even if sources revert.
             (unless (plist-get journal :withdrawn)
               (org-llm-wiki--save org-llm-wiki-ingest--journal
@@ -321,7 +341,7 @@ performs no writes.  In particular, it does not commit a partial set of pages."
                           (org-llm-wiki--path (format "%swithdrawn-%d.org" base index))))))
             (org-llm-wiki-ingest--remove-journal base (length operations))
             (throw 'stale 'retired))
-          (org-llm-wiki--checked-scan state)
+          (org-llm-wiki--validate-scan state scan)
           (org-llm-wiki--unit-text unit scan)
           (cl-loop for operation in operations for index from 0 do
                    (let* ((id (plist-get operation :id))
@@ -331,8 +351,8 @@ performs no writes.  In particular, it does not commit a partial set of pages."
                      (org-llm-wiki-ingest--install
                       operation (org-llm-wiki--path (format "%s%d.org" base index))
                       (org-llm-wiki--path (format "_archive/ingest/%s/%d.org" token index)))))
-          (unless (equal (plist-get journal :snapshot)
-			 (org-llm-wiki-ingest--snapshot (org-llm-wiki--checked-scan state)))
+          (unless (org-llm-wiki-ingest--snapshot-matches-p
+                    (plist-get journal :snapshot) (org-llm-wiki--checked-scan state))
             (error "Sources changed during ingest publication"))
           (dolist (operation operations)
             (let* ((id (plist-get operation :id)) (after (plist-get operation :after)))
@@ -374,7 +394,9 @@ performs no writes.  In particular, it does not commit a partial set of pages."
                  (let ((item (copy-sequence operation)))
                    (setf (plist-get item :text) nil)
                    (push item metadata)))
-        (setf (plist-get plan :operations) (nreverse metadata))
+        (setf (plist-get plan :operations) (nreverse metadata)
+               (plist-get plan :snapshot)
+               (org-llm-wiki-ingest--snapshot-digest (plist-get plan :snapshot)))
         (org-llm-wiki--save org-llm-wiki-ingest--journal (plist-put plan :token token))
         (org-llm-wiki-ingest-recover)))))
 

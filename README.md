@@ -68,7 +68,7 @@ The following block lists all package options and their defaults, plus the HTML 
 
 ;; Source units and request budgets (UTF-8 bytes)
 (setq org-llm-wiki-unit-max-bytes 24576          ; Target unit size
-      org-llm-wiki-unit-hard-max-bytes 98304     ; Hard limit for an indivisible unit
+      org-llm-wiki-unit-hard-max-bytes 98304     ; Split oversized blocks at line boundaries
       org-llm-wiki-ingest-context-page-limit 8   ; Existing pages in ingest context
       org-llm-wiki-ingest-context-max-bytes 98304
       org-llm-wiki-rebuild-input-bytes 98304
