@@ -1129,16 +1129,17 @@ REFRESHED is non-nil after retrying a changed snapshot."
 (defun org-llm-wiki-digest (&optional mode due scope)
   "Start a persistent digest and record entry MODE.
 If DUE is supplied, skip a slot already covered by a complete digest.
-Batch callers and single-file ingestion use the in-process entry point."
+SCOPE limits the digest to one relative source path.
+Batch callers use the in-process entry point."
   (interactive)
-  (if (or noninteractive scope)
+  (if noninteractive
       (org-llm-wiki--digest-in-process mode due scope)
-    (org-llm-wiki-worker-start (or mode 'manual) due)))
+    (org-llm-wiki-worker-start (or mode 'manual) due scope)))
 
 (defun org-llm-wiki--digest-in-process (mode due scope)
   "Run the digest engine for MODE, DUE and SCOPE in this Emacs."
   (when org-llm-wiki--run (signal 'org-llm-wiki-locked (list "A wiki run is already active")))
-  (let* ((lock (org-llm-wiki--lock (or mode 'manual)))
+  (let* ((lock (org-llm-wiki--lock (if scope 'file (or mode 'manual))))
          (skip (condition-case err
                    (and due (org-llm-wiki--slot-covered-p due))
                  (error (org-llm-wiki--unlock-owned lock) (signal (car err) (cdr err))))))
@@ -1300,12 +1301,12 @@ Batch Emacs uses `org-llm-wiki-run-batch' for an explicit one-shot run."
   :type 'boolean :group 'org-llm-wiki
   :set #'org-llm-wiki--set-schedule-enabled)
 
-(defun org-llm-wiki-run-batch (&optional mode due)
-  "Run a digest from batch Emacs and wait for its final status."
+(defun org-llm-wiki-run-batch (&optional mode due scope)
+  "Run a digest for MODE, DUE and SCOPE and wait for its final status."
   (unless noninteractive (user-error "Use org-llm-wiki-digest interactively"))
   (let ((org-llm-wiki--batch-run t)
         (org-llm-wiki--last-status nil))
-    (unless (eq (org-llm-wiki-digest (or mode 'batch) due) 'skipped)
+    (unless (eq (org-llm-wiki-digest (or mode 'batch) due scope) 'skipped)
       (while org-llm-wiki--run
         (if (org-llm-wiki--batch-abort-p)
             (org-llm-wiki-abort)

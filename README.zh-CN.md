@@ -87,7 +87,7 @@
 
 | 命令（`M-x`） | 用途 |
 | --- | --- |
-| `org-llm-wiki-ingest-file` | 先处理来源目录中的一份 Org 文件。 |
+| `org-llm-wiki-ingest-file` | 使用与 `org-llm-wiki-digest` 相同的独立后台进程，处理来源目录中的一份 Org 文件。 |
 | `org-llm-wiki-digest` | 启动独立的 Emacs 进程消化整个来源目录，退出前台 Emacs 后仍会运行。 |
 | `org-llm-wiki-search` / `org-llm-wiki-backlinks` | 在 Emacs 中搜索 Wiki 或查看当前页的反链。 |
 | `org-llm-wiki-query` | 基于检索到的 Wiki 片段提问，用 `C-c C-s` 保存带出处的答案。 |

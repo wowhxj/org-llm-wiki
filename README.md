@@ -87,7 +87,7 @@ For another embedding backend, edit `:url` and `:model`. `:kind` accepts `openai
 
 | Command (`M-x`) | What it does |
 | --- | --- |
-| `org-llm-wiki-ingest-file` | Start with one Org file under the source directory. |
+| `org-llm-wiki-ingest-file` | Process one Org file in the same detached worker used by `org-llm-wiki-digest`. |
 | `org-llm-wiki-digest` | Start a detached Emacs worker for the entire source tree. The worker continues after the interactive Emacs exits. |
 | `org-llm-wiki-search` / `org-llm-wiki-backlinks` | Find pages and inspect incoming links in Emacs. |
 | `org-llm-wiki-query` | Ask a question using retrieved wiki excerpts. Save a cited answer with `C-c C-s`. |

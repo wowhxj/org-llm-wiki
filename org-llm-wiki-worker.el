@@ -31,8 +31,8 @@
           (funcall export setting))
       backend)))
 
-(defun org-llm-wiki-worker-start (mode due)
-  "Launch a detached worker for MODE and optional scheduled slot DUE."
+(defun org-llm-wiki-worker-start (mode due &optional scope)
+  "Launch a detached worker for MODE, scheduled slot DUE and file SCOPE."
   (let ((owner (org-llm-wiki--lock-owner)))
     (when (or org-llm-wiki--run
               (and (file-exists-p (org-llm-wiki--path org-llm-wiki--lock-dir))
@@ -53,7 +53,7 @@
                             (alist-get 'org-llm-wiki-source-directory settings)
                             (expand-file-name org-llm-wiki-source-directory))
                       (prin1-to-string
-                       (list mode due settings (delq nil (mapcar (lambda (path)
+                       (list mode due scope settings (delq nil (mapcar (lambda (path)
                                                                   (and path (expand-file-name path)))
                                                                 load-path)) backend model))))
            (default-directory (file-name-as-directory temporary-file-directory))
@@ -92,7 +92,7 @@
 (defun org-llm-wiki-worker-main ()
   "Read launcher settings over stdin and run the detached digest."
   (condition-case err
-      (pcase-let ((`(,mode ,due ,settings ,paths ,backend ,model)
+      (pcase-let ((`(,mode ,due ,scope ,settings ,paths ,backend ,model)
                    (car (read-from-string (decode-coding-string
                                            (base64-decode-string (read-string "")) 'utf-8)))))
         (setq load-path (cons org-llm-wiki-worker--library-directory paths))
@@ -102,7 +102,7 @@
         (when (consp backend)
           (require (car backend) nil t))
         (customize-set-variable 'gptel-backend backend)
-        (org-llm-wiki-run-batch mode due))
+        (org-llm-wiki-run-batch mode due scope))
     (org-llm-wiki-locked (message "Wiki worker: another digest owns the lock") (kill-emacs 1))
     (error (message "Wiki worker setup failed (%s)" (car err)) (kill-emacs 1))))
 
