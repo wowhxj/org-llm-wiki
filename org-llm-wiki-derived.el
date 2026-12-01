@@ -274,14 +274,17 @@ Outside a managed page, or with prefix argument HOME, open the homepage."
     (org-llm-wiki--write (org-llm-wiki--path "index.org")
                          "#+title: Wiki Index\n\n来源等待复核。\n")))
 
-(defun org-llm-wiki-index-embeddings (&optional callback reset-search)
+(defun org-llm-wiki-index-embeddings (&optional callback reset-search indexed)
   "Fill missing embeddings and call CALLBACK with the number of failed pages.
-When RESET-SEARCH is non-nil, discard all cached index rows first."
+When RESET-SEARCH is non-nil, discard all cached index rows first.
+INDEXED, when supplied by the digest holding the Wiki lock, contains
+an `indexed' marker followed by the pages it has just indexed."
   (interactive)
   (let* ((root (org-llm-wiki--root))
          (source org-llm-wiki-source-directory)
-         (pages (org-llm-wiki-call-with-lock
-                 root (lambda () (org-llm-wiki-derived-refresh nil nil reset-search))))
+         (pages (if indexed (cdr indexed)
+                  (org-llm-wiki-call-with-lock
+                   root (lambda () (org-llm-wiki-derived-refresh nil nil reset-search)))))
          (db (org-llm-wiki-search-open root))
          (dispatch org-llm-wiki--background-dispatch))
     (cl-labels ((resume (rest failures)

@@ -42,6 +42,8 @@
 (declare-function org-llm-wiki-reconcile-archive-review "org-llm-wiki-reconcile" (state id))
 
 (defvar org-llm-wiki--run nil "Current asynchronous run, or nil.")
+(defvar org-llm-wiki--batch-run nil)
+(defconst org-llm-wiki--abort-file "_meta/org-llm-wiki/abort-run.sexp")
 (defvar org-llm-wiki--last-status nil "Most recent digest result in this Emacs.")
 (defcustom org-llm-wiki-auto-embed t
   "Whether digest uses embeddings for page recall and indexes them on completion."
@@ -218,7 +220,8 @@
           (org-llm-wiki--save (concat org-llm-wiki--lock-dir "/owner.sexp")
                               (list :pid (emacs-pid) :host (system-name) :time (current-time)
                                     :run-id (secure-hash 'sha256 (format "%s:%s:%s" (emacs-pid) (current-time) (random)))
-                                    :mode (or mode 'maintenance)))
+                                    :mode (or mode 'maintenance)
+                                    :batch-worker org-llm-wiki--batch-run))
           path)
       (error (delete-directory path) (signal (car err) (cdr err))))))
 
@@ -826,7 +829,8 @@ REFRESHED is non-nil after retrying a changed snapshot."
 
 (defun org-llm-wiki--next ()
   "Advance the asynchronous queue after a fresh source scan."
-  (when org-llm-wiki--run
+  (when (and org-llm-wiki--run
+             (not (when (org-llm-wiki--batch-abort-p) (org-llm-wiki-abort) t)))
     (condition-case err
         (let* ((state (org-llm-wiki--state)) (scan (org-llm-wiki--safe-scan state))
                (units (plist-get scan :units))
@@ -852,9 +856,20 @@ REFRESHED is non-nil after retrying a changed snapshot."
             (let ((pages (org-llm-wiki-derived-refresh org-llm-wiki-html-auto-build)))
               (require 'org-llm-wiki-lint)
               (let ((issues (org-llm-wiki-lint--links pages)))
-                (when issues (message "Wiki link check found %d issues" (length issues)))))
-            (org-llm-wiki--finish (if (or blocked failed) 'partial 'complete)
-                                 (and (or blocked failed) "Some source units remain pending"))))
+                (when issues (message "Wiki link check found %d issues" (length issues))))
+              (cond
+               ((org-llm-wiki--batch-abort-p) (org-llm-wiki-abort))
+               ((or blocked failed)
+                (org-llm-wiki--finish 'partial "Some source units remain pending"))
+               ((and org-llm-wiki--batch-run org-llm-wiki-auto-embed)
+                (org-llm-wiki--phase "indexing embeddings")
+                (org-llm-wiki-index-embeddings
+                 (lambda (failures)
+                   (if (> failures 0)
+                       (org-llm-wiki--finish 'partial "Some Wiki embeddings remain pending")
+                     (org-llm-wiki--finish 'complete)))
+                 nil (cons 'indexed pages)))
+               (t (org-llm-wiki--finish 'complete))))))
       (error (org-llm-wiki--finish 'partial (error-message-string err))))))
 
 (declare-function org-llm-wiki-update--recover "org-llm-wiki-update" ())
@@ -933,9 +948,12 @@ REFRESHED is non-nil after retrying a changed snapshot."
   (interactive)
   (let* ((owner (org-llm-wiki--lock-owner))
          (run (org-llm-wiki--read org-llm-wiki--run-journal))
-         (active (and (plist-get run :id)
-                      (equal (plist-get run :id) (plist-get owner :run-id))
+         (active (and (plist-get owner :run-id)
+                      (or (plist-get owner :batch-worker)
+                          (equal (plist-get run :id) (plist-get owner :run-id)))
                       (not (org-llm-wiki--dead-lock-p owner))))
+         (stopping (and active (equal (plist-get owner :run-id)
+                                      (org-llm-wiki--read org-llm-wiki--abort-file))))
          (last (unless active (org-llm-wiki--read org-llm-wiki--last-run-file)))
          (state (org-llm-wiki--state))
          (inhibit-read-only t))
@@ -943,8 +961,9 @@ REFRESHED is non-nil after retrying a changed snapshot."
       (erase-buffer)
       (insert (format "Org LLM Wiki — saved progress\n\nWiki: %s\n" (org-llm-wiki--root)))
       (insert (format "Status: %s\n"
-                      (cond (active (format "Digest running (%s, PID %s)"
-                                            (plist-get run :mode) (plist-get owner :pid)))
+                      (cond (stopping "Stop requested; waiting for a safe checkpoint")
+                            (active (format "Digest running (%s, PID %s)"
+                                            (plist-get owner :mode) (plist-get owner :pid)))
                             (run "Digest journal pending recovery")
                             (last (format "Last digest: %s" (plist-get last :status)))
                             (t "No recorded digest"))))
@@ -982,8 +1001,7 @@ REFRESHED is non-nil after retrying a changed snapshot."
   "Show live local progress or the current Wiki's saved digest progress."
   (interactive)
   (let ((local (get-buffer "*Org LLM Wiki Progress*")))
-    (if (and local (or org-llm-wiki--run
-                       (not (org-llm-wiki--read org-llm-wiki--run-journal))))
+    (if (and local org-llm-wiki--run)
         (display-buffer local)
       (let ((root (org-llm-wiki--root)))
         (with-current-buffer (get-buffer-create "*Org LLM Wiki Saved Progress*")
@@ -1106,10 +1124,19 @@ REFRESHED is non-nil after retrying a changed snapshot."
             (org-llm-wiki--next))))
     (error (org-llm-wiki--finish 'partial (error-message-string err)))))
 
+(autoload 'org-llm-wiki-worker-start "org-llm-wiki-worker")
+
 (defun org-llm-wiki-digest (&optional mode due scope)
-  "Digest and reconcile sources asynchronously, recording entry MODE.
-If DUE is supplied, skip a slot already covered by a complete digest."
+  "Start a persistent digest and record entry MODE.
+If DUE is supplied, skip a slot already covered by a complete digest.
+Batch callers and single-file ingestion use the in-process entry point."
   (interactive)
+  (if (or noninteractive scope)
+      (org-llm-wiki--digest-in-process mode due scope)
+    (org-llm-wiki-worker-start (or mode 'manual) due)))
+
+(defun org-llm-wiki--digest-in-process (mode due scope)
+  "Run the digest engine for MODE, DUE and SCOPE in this Emacs."
   (when org-llm-wiki--run (signal 'org-llm-wiki-locked (list "A wiki run is already active")))
   (let* ((lock (org-llm-wiki--lock (or mode 'manual)))
          (skip (condition-case err
@@ -1144,10 +1171,27 @@ Scan the complete source tree for safety; unrelated dirty sources remain pending
       (user-error "Select an eligible non-symlink Org file inside the source root"))
     (org-llm-wiki-digest 'manual nil relative)))
 
+(defun org-llm-wiki--batch-abort-p ()
+  "Return non-nil when this batch run has received a stop request."
+  (when-let* ((run-id (and org-llm-wiki--batch-run
+                           (plist-get (org-llm-wiki--lock-owner) :run-id))))
+    (equal run-id (org-llm-wiki--read org-llm-wiki--abort-file))))
+
 (defun org-llm-wiki-abort ()
-  "Cancel the current run and retain processed units."
+  "Stop the current Wiki digest and retain processed units."
   (interactive)
-  (when org-llm-wiki--run
+  (if (not org-llm-wiki--run)
+      (let ((owner (org-llm-wiki--lock-owner)))
+        (if (and (plist-get owner :run-id)
+                 (not (org-llm-wiki--dead-lock-p owner))
+                 (plist-get owner :batch-worker))
+            (progn
+              (org-llm-wiki--save org-llm-wiki--abort-file (plist-get owner :run-id))
+              (message "Org LLM Wiki: stop requested for digest PID %s" (plist-get owner :pid)))
+          (if (and (eq (plist-get owner :mode) 'batch)
+                   (not (org-llm-wiki--dead-lock-p owner)))
+              (user-error "This digest predates cross-process abort; stop it from its launcher")
+            (message "Org LLM Wiki: no active digest"))))
     (if-let* ((dispatch (and (not org-llm-wiki--background-dispatch)
                              (plist-get org-llm-wiki--run :dispatch))))
         (progn
@@ -1192,9 +1236,15 @@ Scan the complete source tree for safety; unrelated dirty sources remain pending
                  (decoded-time-month today) (decoded-time-year today))))
 
 (defun org-llm-wiki--slot-covered-p (time)
-  "Return whether a complete local digest has covered TIME."
-  (let ((last (plist-get (org-llm-wiki--state) :last-complete-time)))
-    (and (numberp last) (>= last (float-time time)))))
+  "Return whether TIME is covered by a full digest or an explicit stop."
+  (let* ((due (float-time time))
+         (complete (plist-get (org-llm-wiki--state) :last-complete-time))
+         (last (org-llm-wiki--read org-llm-wiki--last-run-file))
+         (finished (plist-get last :finished)))
+    (or (and (numberp complete) (>= complete due))
+        (and (eq (plist-get last :status) 'aborted)
+             (not (eq (plist-get last :mode) 'file))
+             (numberp finished) (>= finished due)))))
 
 (defun org-llm-wiki--schedule-next ()
   "Schedule the next daily digest on the local calendar."
@@ -1250,18 +1300,17 @@ Batch Emacs uses `org-llm-wiki-run-batch' for an explicit one-shot run."
   :type 'boolean :group 'org-llm-wiki
   :set #'org-llm-wiki--set-schedule-enabled)
 
-(defun org-llm-wiki-run-batch ()
+(defun org-llm-wiki-run-batch (&optional mode due)
   "Run a digest from batch Emacs and wait for its final status."
   (unless noninteractive (user-error "Use org-llm-wiki-digest interactively"))
-  (org-llm-wiki-digest 'batch)
-  (while org-llm-wiki--run (accept-process-output nil 0.1))
-  (unless (eq org-llm-wiki--last-status 'complete)
-    (kill-emacs 1))
-  (when org-llm-wiki-auto-embed
-    (let ((done nil) (failures nil))
-      (org-llm-wiki-index-embeddings (lambda (n) (setq failures n done t)))
-      (while (not done) (accept-process-output nil 0.1))
-      (when (and failures (> failures 0)) (kill-emacs 1)))))
+  (let ((org-llm-wiki--batch-run t)
+        (org-llm-wiki--last-status nil))
+    (unless (eq (org-llm-wiki-digest (or mode 'batch) due) 'skipped)
+      (while org-llm-wiki--run
+        (if (org-llm-wiki--batch-abort-p)
+            (org-llm-wiki-abort)
+          (accept-process-output nil 0.25)))
+      (unless (memq org-llm-wiki--last-status '(complete aborted)) (kill-emacs 1)))))
 
 (provide 'org-llm-wiki)
 ;;; org-llm-wiki.el ends here

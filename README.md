@@ -88,11 +88,11 @@ For another embedding backend, edit `:url` and `:model`. `:kind` accepts `openai
 | Command (`M-x`) | What it does |
 | --- | --- |
 | `org-llm-wiki-ingest-file` | Start with one Org file under the source directory. |
-| `org-llm-wiki-digest` | Process the source tree and reconcile existing wiki pages. |
+| `org-llm-wiki-digest` | Start a detached Emacs worker for the entire source tree. The worker continues after the interactive Emacs exits. |
 | `org-llm-wiki-search` / `org-llm-wiki-backlinks` | Find pages and inspect incoming links in Emacs. |
 | `org-llm-wiki-query` | Ask a question using retrieved wiki excerpts. Save a cited answer with `C-c C-s`. |
 | `org-llm-wiki-progress` | Show the current or most recent digest phase, scan progress, and recent events. |
-| `org-llm-wiki-abort` | Cancel an active digest. |
+| `org-llm-wiki-abort` | Request a safe stop, including from a newly opened Emacs. The next digest resumes from saved units. |
 | `org-llm-wiki-status` / `org-llm-wiki-conflicts` | Check pending work and review changes that need a decision. |
 | `org-llm-wiki-open-html` | Open the local browser reader. The exported `_site/index.html` also works directly from disk with offline keyword search. |
 | `org-llm-wiki-schedule-mode` | Opt in to daily digestion while Emacs is running. |
