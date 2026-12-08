@@ -522,6 +522,23 @@ abort the scan so its result cannot be used to infer deletions."
           :policy policy :stats (list :total-files total
                                       :total-units (hash-table-count units)))))
 
+(defun org-llm-wiki-source--checked-file (root relative hash &optional parse)
+  "Verify RELATIVE against HASH and optionally parse those same bytes."
+  (let ((path (expand-file-name relative root)))
+    (unless (and hash (not (org-llm-wiki-source-path-excluded-p relative))
+                 (file-regular-p path) (not (file-symlink-p path))
+                 (file-in-directory-p path root))
+      (error "Source changed during request"))
+    (with-temp-buffer
+      (set-buffer-multibyte nil)
+      (insert-file-contents-literally path)
+      (unless (equal hash (secure-hash 'sha256 (current-buffer)))
+        (error "Source changed during request"))
+      (when parse
+        (decode-coding-region (point-min) (point-max) 'utf-8-unix)
+        (set-buffer-multibyte t)
+        (org-llm-wiki-source--parse-buffer relative)))))
+
 (defun org-llm-wiki-source-load-unit-text (unit-id relpath &optional root)
   "Read current visible text for UNIT-ID from RELPATH in ROOT."
   (let* ((dir (expand-file-name (or root org-llm-wiki-source-directory)))
