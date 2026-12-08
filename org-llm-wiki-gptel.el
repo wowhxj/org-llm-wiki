@@ -110,8 +110,8 @@ The caller is responsible for checking visibility and source versions."
     (error "Invalid prompt arguments"))
   (cons (concat
          "Return only a JSON object with version:1, mode, source_unit_id, "
-         "and changes array. In ingest, each change is either detach_source "
-         "with action, page_id and reason, or upsert. In reconcile return "
+         "and changes array. In ingest, every change must be upsert; never "
+         "detach_source. In reconcile return "
          "one reconcile_update. Upsert and reconcile_update require action, "
          "page_id, base_output_sha256, type, title, slug_hint, summary, tags "
          "(string array), confidence (high, medium or low), contested "

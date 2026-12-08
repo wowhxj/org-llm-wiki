@@ -754,6 +754,18 @@ Each version contains :id, :path and :hash.  Return nil on uncertainty."
       (error (message "Could not checkpoint Wiki failure metadata"))))
   (message "Wiki source remains pending (%s): %s" reason id))
 
+(defun org-llm-wiki--rejection-guidance (reason)
+  "Return safe corrective guidance for rejection REASON."
+  (or (cdr (assq reason
+                 '((detach-not-allowed . "Only upsert is allowed; do not detach sources.")
+                   (duplicate-page . "Each page may occur only once in changes.")
+                   (new-page-baseline . "New pages require null page_id and null base_output_sha256.")
+                   (new-page-collision . "Choose a different, specific slug for the new page.")
+                   (unauthorized-page . "Only page IDs in Authorized page context may be updated; otherwise create a distinct new page.")
+                   (page-type-mismatch . "An existing page must retain the type shown in its page ID.")
+                   (baseline-mismatch . "Copy the exact SHA-256 baseline shown with the authorized page."))))
+      "Only upsert authorized pages with their exact baselines, or create distinct new pages."))
+
 (defun org-llm-wiki--send-unit (unit ids &optional correcting refreshed)
   "Send UNIT with recalled IDS under the digest lock.
 When CORRECTING, request a replacement for a rejected page operation.
@@ -768,9 +780,8 @@ REFRESHED is non-nil after retrying a changed snapshot."
            (org-llm-wiki-gptel-request-contract
             (if correcting
                  (concat (plist-get prepared :system)
-                         "\nThe prior operation was rejected. Update only an authorized page "
-                         "with its exact baseline. For a new page, use a distinct, specific "
-                         "slug. Each page may appear once. Do not detach sources on ingest.")
+                         "\nThe prior operation was rejected. "
+                         (org-llm-wiki--rejection-guidance correcting))
                (plist-get prepared :system))
              (plist-get prepared :prompt)
             (lambda ()
@@ -786,9 +797,9 @@ REFRESHED is non-nil after retrying a changed snapshot."
                       (let (rejected stale)
                         (unless failure
                           (org-llm-wiki--phase "saving result")
-                          (condition-case nil
+                          (condition-case rejection
                               (org-llm-wiki-ingest-commit prepared answer)
-                            (org-llm-wiki-ingest-rejected (setq rejected t))
+                            (org-llm-wiki-ingest-rejected (setq rejected (or (cadr rejection) 'rejected-page-operation)))
                             (org-llm-wiki-ingest-stale-snapshot (setq stale t))))
                         (cond
                          ((and stale (not refreshed))
@@ -796,13 +807,13 @@ REFRESHED is non-nil after retrying a changed snapshot."
                           (org-llm-wiki--send-unit unit ids correcting t))
                          ((and rejected (not correcting))
                           (org-llm-wiki--phase "retrying rejected page operation")
-                          (org-llm-wiki--send-unit unit ids t refreshed))
+                          (org-llm-wiki--send-unit unit ids rejected refreshed))
                          (t
                           (when (or failure rejected stale)
                             (org-llm-wiki--record-request-failure
                              (plist-get unit :unit-id)
                              (cond (stale 'source-snapshot-changed)
-                                   (rejected 'rejected-page-operation)
+                                   (rejected rejected)
                                    (t 'model-request-failed))))
                           (org-llm-wiki--next))))
                       (error (org-llm-wiki--finish 'partial (error-message-string err))))))))))
