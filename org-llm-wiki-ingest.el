@@ -147,6 +147,48 @@ Return a function that invalidates pending results and closes the index."
         (sqlite-error (if active (finish nil 'error) (signal (car err) (cdr err)))))
       (lambda () (setq active nil) (close)))))
 
+(defvar org-llm-wiki-ingest--title-cache nil
+  "Current Wiki root and local title tokens keyed by page ID and version.")
+
+(defun org-llm-wiki-ingest--title-tokens (id page)
+  "Read only the title prefix of PAGE for local ranking of ID."
+  (let ((slug (car (last (split-string id ":")))) title)
+    (condition-case nil
+        (let ((file (org-llm-wiki--path (plist-get page :path))))
+          (when (file-regular-p file)
+            (with-temp-buffer
+              (insert-file-contents file nil 0 (min 4096 (file-attribute-size (file-attributes file))))
+              (goto-char (point-min))
+              (let ((case-fold-search t))
+                (when (re-search-forward "^#\\+title:[ \t]*\\([^\n]+\\)\n" nil t)
+                  (setq title (match-string-no-properties 1)))))))
+      (error nil))
+    (delete-dups (org-llm-wiki-search--tokens (concat title " " slug)))))
+
+(defun org-llm-wiki-ingest--rank-titles (entries text)
+  "Rank ENTRIES by local title matches in the first 4096 characters of TEXT.
+Ranking does not authorize a page.  Its output still needs full validation."
+  (let* ((root (org-llm-wiki--root))
+         (previous (and (equal root (car org-llm-wiki-ingest--title-cache))
+                        (cdr org-llm-wiki-ingest--title-cache)))
+         (cache (make-hash-table :test 'equal))
+         (query (make-hash-table :test 'equal))
+         scored)
+    (dolist (token (org-llm-wiki-search--tokens (substring text 0 (min 4096 (length text)))))
+      (puthash token t query))
+    (dolist (entry entries)
+      (let* ((id (car entry)) (page (cdr entry))
+             (version (cons (plist-get page :path) (plist-get page :hash)))
+             (cached (and previous (gethash id previous)))
+             (tokens (if (equal version (car cached)) (cdr cached)
+                       (org-llm-wiki-ingest--title-tokens id page)))
+             (matches (cl-count-if (lambda (token) (gethash token query)) tokens)))
+        (puthash id (cons version tokens) cache)
+        (when (> matches 0)
+          (push (cons matches entry) scored))))
+    (setq org-llm-wiki-ingest--title-cache (cons root cache))
+    (mapcar #'cdr (cl-stable-sort (nreverse scored) #'> :key #'car))))
+
 (defun org-llm-wiki-ingest-prepare (unit &optional ranked-ids)
   "Prepare UNIT for ingest; caller must hold the Wiki lock throughout request.
 Return an in-memory plist with :system, :prompt and authorization snapshot.
@@ -163,9 +205,6 @@ Signal `org-llm-wiki-ingest-conflict' on uncertainty.  No data is written."
          (text (and now (funcall load-text now)))
          (entries (sort (copy-sequence (plist-get state :pages))
                         (lambda (a b) (string< (car a) (car b)))))
-         (ranked (delq nil (mapcar (lambda (id) (assoc id entries))
-                                   (delete-dups (copy-sequence ranked-ids)))))
-         (entries (append ranked (cl-remove-if (lambda (entry) (memq entry ranked)) entries)))
          (limit org-llm-wiki-ingest-context-page-limit)
          (remaining org-llm-wiki-ingest-context-max-bytes)
          (separator "\n\n---\n\n")
@@ -177,17 +216,26 @@ Signal `org-llm-wiki-ingest-conflict' on uncertainty.  No data is written."
                  (integerp org-llm-wiki-ingest-context-max-bytes)
                  (> org-llm-wiki-ingest-context-max-bytes 0))
       (signal 'org-llm-wiki-ingest-conflict (list "Invalid or stale new source")))
-    (while (and entries (< (length pages) limit) (> remaining 0))
-      (let* ((entry (pop entries))
-             (budget (- remaining (if contexts (string-bytes separator) 0))))
-        ;; Only complete, verified contexts authorize a page update.
-        (condition-case nil
-            (when-let* ((context (org-llm-wiki-ingest--page-context
-                                   (car entry) (cdr entry) state scan budget load-text)))
-              (push (cons (car entry) (copy-tree (cdr entry))) pages)
-              (push context contexts)
-              (setq remaining (- budget (string-bytes context))))
-          (org-llm-wiki-ingest-conflict nil))))
+    (when (> limit 0)
+      (let* ((by-id (make-hash-table :test 'equal))
+             (ranked (if ranked-ids
+                         (progn
+                           (dolist (entry entries) (puthash (car entry) entry by-id))
+                           (delq nil (mapcar (lambda (id) (gethash id by-id)) ranked-ids)))
+                       (org-llm-wiki-ingest--rank-titles entries text))))
+        (setq entries (delete-dups (append ranked entries))))
+      (cl-loop repeat (max 32 limit)
+               while (and entries (< (length pages) limit) (> remaining 0)) do
+               (let* ((entry (pop entries))
+                      (budget (- remaining (if contexts (string-bytes separator) 0))))
+                 ;; Only complete, verified contexts authorize a page update.
+                 (condition-case nil
+                     (when-let* ((context (org-llm-wiki-ingest--page-context
+                                           (car entry) (cdr entry) state scan budget load-text)))
+                       (push (cons (car entry) (copy-tree (cdr entry))) pages)
+                       (push context contexts)
+                       (setq remaining (- budget (string-bytes context))))
+                   (org-llm-wiki-ingest-conflict nil)))))
     (let ((root (plist-get scan :root))
           (used (make-hash-table :test #'equal)))
       (unless (and (equal (plist-get scan :policy) (org-llm-wiki-source-policy-hash))
